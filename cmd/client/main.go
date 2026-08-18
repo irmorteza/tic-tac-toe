@@ -101,6 +101,10 @@ func playGame(addr string, stdin *bufio.Scanner) {
 		case protocol.OpponentLeft:
 			fmt.Println("opponent left the game")
 			return
+
+		case protocol.ServerShutdown:
+			fmt.Println("server is shutting down")
+			return
 		}
 	}
 }

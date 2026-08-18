@@ -10,18 +10,20 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"sync"
 )
 
 // Message type discriminators, carried as the "type" field on every message.
 const (
-	TypeJoinGame     = "join_game"
-	TypeMove         = "move"
-	TypeWaiting      = "waiting"
-	TypeGameStart    = "game_start"
-	TypeBoardUpdate  = "board_update"
-	TypeGameOver     = "game_over"
-	TypeOpponentLeft = "opponent_left"
-	TypeError        = "error"
+	TypeJoinGame       = "join_game"
+	TypeMove           = "move"
+	TypeWaiting        = "waiting"
+	TypeGameStart      = "game_start"
+	TypeBoardUpdate    = "board_update"
+	TypeGameOver       = "game_over"
+	TypeOpponentLeft   = "opponent_left"
+	TypeError          = "error"
+	TypeServerShutdown = "server_shutdown"
 )
 
 // Client -> server messages.
@@ -72,6 +74,10 @@ type Error struct {
 	Message string `json:"message"`
 }
 
+type ServerShutdown struct {
+	Type string `json:"type"`
+}
+
 // Encode marshals msg as one line of JSON terminated with "\n".
 func Encode(w io.Writer, msg any) error {
 	data, err := json.Marshal(msg)
@@ -119,6 +125,8 @@ func Decode(r *bufio.Reader) (any, error) {
 		return decodeAs[OpponentLeft](line)
 	case TypeError:
 		return decodeAs[Error](line)
+	case TypeServerShutdown:
+		return decodeAs[ServerShutdown](line)
 	default:
 		return nil, fmt.Errorf("protocol: decode: unknown message type %q", sniff.Type)
 	}
@@ -136,8 +144,9 @@ func decodeAs[T any](line string) (any, error) {
 // message per line. Used by both the server (per accepted connection) and
 // the client (its single connection to the server).
 type Conn struct {
-	rwc io.ReadWriteCloser
-	r   *bufio.Reader
+	rwc    io.ReadWriteCloser
+	r      *bufio.Reader
+	sendMu sync.Mutex
 }
 
 // NewConn wraps an already-established connection.
@@ -145,8 +154,12 @@ func NewConn(rwc io.ReadWriteCloser) *Conn {
 	return &Conn{rwc: rwc, r: bufio.NewReader(rwc)}
 }
 
-// Send encodes and writes msg.
+// Send encodes and writes msg. Safe for concurrent use: a room broadcast
+// and a server-shutdown notification can both target the same Conn from
+// different goroutines.
 func (c *Conn) Send(msg any) error {
+	c.sendMu.Lock()
+	defer c.sendMu.Unlock()
 	return Encode(c.rwc, msg)
 }
 

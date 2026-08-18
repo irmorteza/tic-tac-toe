@@ -1,8 +1,10 @@
 package main
 
 import (
+	"context"
 	"net"
 	"testing"
+	"time"
 
 	"tictactoe/internal/protocol"
 )
@@ -35,8 +37,12 @@ func startTestServer(t *testing.T) string {
 	if err != nil {
 		t.Fatalf("listen: %v", err)
 	}
-	t.Cleanup(func() { ln.Close() })
-	go serve(ln)
+	ctx, cancel := context.WithCancel(context.Background())
+	t.Cleanup(func() {
+		cancel()
+		ln.Close()
+	})
+	go serve(ctx, ln)
 	return ln.Addr().String()
 }
 
@@ -122,5 +128,109 @@ func TestServeSendsOpponentLeftOnDisconnect(t *testing.T) {
 	}
 	if _, ok := left.(protocol.OpponentLeft); !ok {
 		t.Fatalf("got %#v, want OpponentLeft", left)
+	}
+}
+
+func TestServeReturnsNilAfterContextCancelledWithNoClients(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- serve(ctx, ln) }()
+
+	cancel()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("serve returned %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve did not return after context cancellation")
+	}
+
+	if _, err := net.Dial("tcp", ln.Addr().String()); err == nil {
+		t.Fatal("expected dial to fail once the server has shut down")
+	}
+}
+
+func TestServeSendsServerShutdownToWaitingClientAndCloses(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	errCh := make(chan error, 1)
+	go func() { errCh <- serve(ctx, ln) }()
+
+	a := dialAndJoin(t, ln.Addr().String())
+	defer a.Close()
+	mustReceive(t, a) // waiting
+
+	cancel()
+
+	msg, err := a.Receive()
+	if err != nil {
+		t.Fatalf("receive: %v", err)
+	}
+	if _, ok := msg.(protocol.ServerShutdown); !ok {
+		t.Fatalf("got %#v, want ServerShutdown", msg)
+	}
+
+	if _, err := a.Receive(); err == nil {
+		t.Fatal("expected connection to be closed after server_shutdown")
+	}
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			t.Fatalf("serve returned %v, want nil", err)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("serve did not return after context cancellation")
+	}
+}
+
+func TestServeSendsServerShutdownToBothPlayersMidGame(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	go serve(ctx, ln)
+
+	a := dialAndJoin(t, ln.Addr().String())
+	defer a.Close()
+	mustReceive(t, a) // waiting
+
+	b := dialAndJoin(t, ln.Addr().String())
+	defer b.Close()
+
+	mustReceive(t, a) // game_start
+	mustReceive(t, b) // game_start
+
+	cancel()
+
+	aMsg := mustReceive(t, a)
+	if _, ok := aMsg.(protocol.ServerShutdown); !ok {
+		t.Fatalf("a got %#v, want ServerShutdown", aMsg)
+	}
+	bMsg := mustReceive(t, b)
+	if _, ok := bMsg.(protocol.ServerShutdown); !ok {
+		t.Fatalf("b got %#v, want ServerShutdown", bMsg)
 	}
 }

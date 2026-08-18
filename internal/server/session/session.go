@@ -1,6 +1,8 @@
 package session
 
 import (
+	"context"
+
 	"tictactoe/internal/protocol"
 	"tictactoe/internal/server/lobby"
 	"tictactoe/internal/server/room"
@@ -18,9 +20,16 @@ type Conn interface {
 // Handle speaks the tic-tac-toe protocol on conn: waits for join_game,
 // pairs via the lobby (sending waiting if no opponent is available yet),
 // then relays moves into the resulting room until the client disconnects.
-func Handle(l *lobby.Lobby, c Conn) {
+//
+// Handle learns about shutdown the same way it learns about a disconnect:
+// the caller closes c, which unblocks the pending c.Receive(). The one
+// exception is the wait for pairing just below, which blocks on the
+// lobby's channel rather than on c -- closing c can't wake that up, so it
+// also selects on ctx.Done(). It then still waits for c.Receive() to
+// return rather than closing c itself, so the caller's shutdown message
+// (if any) is always sent before the connection closes.
+func Handle(ctx context.Context, l *lobby.Lobby, c Conn) {
 	defer c.Close()
-	// c := protocol.NewConn(conn)
 
 	msg, err := c.Receive()
 	if err != nil {
@@ -40,7 +49,12 @@ func Handle(l *lobby.Lobby, c Conn) {
 		if err := c.Send(protocol.Waiting{Type: protocol.TypeWaiting}); err != nil {
 			return
 		}
-		r = <-pairedCh
+		select {
+		case r = <-pairedCh:
+		case <-ctx.Done():
+			c.Receive()
+			return
+		}
 	}
 
 	for {

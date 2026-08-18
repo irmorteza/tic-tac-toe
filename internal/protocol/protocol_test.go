@@ -6,6 +6,7 @@ import (
 	"net"
 	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"tictactoe/internal/protocol"
@@ -43,6 +44,7 @@ func TestEncodeDecodeRoundTrip(t *testing.T) {
 		}},
 		{"opponent_left", protocol.OpponentLeft{Type: protocol.TypeOpponentLeft}},
 		{"error", protocol.Error{Type: protocol.TypeError, Message: "cell occupied"}},
+		{"server_shutdown", protocol.ServerShutdown{Type: protocol.TypeServerShutdown}},
 	}
 
 	for _, tc := range cases {
@@ -153,6 +155,50 @@ func TestConnSendReceiveRoundTrip(t *testing.T) {
 	if !reflect.DeepEqual(got, sent) {
 		t.Fatalf("got %#v, want %#v", got, sent)
 	}
+}
+
+// TestConnSendIsSafeForConcurrentUse guards against the real scenario in
+// serve(): a shutdown goroutine may Send to a Conn at the same moment a
+// room broadcast (running on another player's goroutine) also Sends to it.
+func TestConnSendIsSafeForConcurrentUse(t *testing.T) {
+	ln, err := net.Listen("tcp", "127.0.0.1:0")
+	if err != nil {
+		t.Fatalf("listen: %v", err)
+	}
+	defer ln.Close()
+
+	go func() {
+		conn, err := ln.Accept()
+		if err != nil {
+			return
+		}
+		defer conn.Close()
+		r := bufio.NewReader(conn)
+		for {
+			if _, err := r.ReadString('\n'); err != nil {
+				return
+			}
+		}
+	}()
+
+	clientConn, err := net.Dial("tcp", ln.Addr().String())
+	if err != nil {
+		t.Fatalf("dial: %v", err)
+	}
+	defer clientConn.Close()
+
+	c := protocol.NewConn(clientConn)
+
+	const n = 50
+	var wg sync.WaitGroup
+	for i := 0; i < n; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			c.Send(protocol.Waiting{Type: protocol.TypeWaiting})
+		}()
+	}
+	wg.Wait()
 }
 
 func TestConnSendReceiveMultipleMessages(t *testing.T) {

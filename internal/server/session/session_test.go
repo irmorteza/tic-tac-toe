@@ -1,8 +1,10 @@
 package session_test
 
 import (
+	"context"
 	"net"
 	"testing"
+	"time"
 
 	"tictactoe/internal/protocol"
 	"tictactoe/internal/server/lobby"
@@ -13,9 +15,9 @@ import (
 // starts session.Handle on the server side, returning a protocol.Conn for
 // the client side to drive the exchange. No real socket or net.Listener is
 // involved -- this is what makes Handle testable on its own.
-func newSimulatedPlayer(l *lobby.Lobby) *protocol.Conn {
+func newSimulatedPlayer(ctx context.Context, l *lobby.Lobby) *protocol.Conn {
 	serverSide, clientSide := net.Pipe()
-	go session.Handle(l, protocol.NewConn(serverSide)) // wrap before passing in
+	go session.Handle(ctx, l, protocol.NewConn(serverSide)) // wrap before passing in
 	return protocol.NewConn(clientSide)
 }
 
@@ -31,7 +33,7 @@ func mustReceive(t *testing.T, c *protocol.Conn) any {
 func TestHandlePairsTwoPlayersWithGameStart(t *testing.T) {
 	l := &lobby.Lobby{}
 
-	a := newSimulatedPlayer(l)
+	a := newSimulatedPlayer(context.Background(), l)
 	defer a.Close()
 	if err := a.Send(protocol.JoinGame{Type: protocol.TypeJoinGame}); err != nil {
 		t.Fatalf("a send join_game: %v", err)
@@ -41,7 +43,7 @@ func TestHandlePairsTwoPlayersWithGameStart(t *testing.T) {
 		t.Fatal("expected a to receive Waiting first")
 	}
 
-	b := newSimulatedPlayer(l)
+	b := newSimulatedPlayer(context.Background(), l)
 	defer b.Close()
 	if err := b.Send(protocol.JoinGame{Type: protocol.TypeJoinGame}); err != nil {
 		t.Fatalf("b send join_game: %v", err)
@@ -64,12 +66,12 @@ func TestHandlePairsTwoPlayersWithGameStart(t *testing.T) {
 func TestHandleRelaysMoveAsBoardUpdateToBoth(t *testing.T) {
 	l := &lobby.Lobby{}
 
-	a := newSimulatedPlayer(l)
+	a := newSimulatedPlayer(context.Background(), l)
 	defer a.Close()
 	a.Send(protocol.JoinGame{Type: protocol.TypeJoinGame})
 	mustReceive(t, a) // waiting
 
-	b := newSimulatedPlayer(l)
+	b := newSimulatedPlayer(context.Background(), l)
 	defer b.Close()
 	b.Send(protocol.JoinGame{Type: protocol.TypeJoinGame})
 
@@ -100,12 +102,12 @@ func TestHandleRelaysMoveAsBoardUpdateToBoth(t *testing.T) {
 func TestHandleSendsOpponentLeftOnDisconnect(t *testing.T) {
 	l := &lobby.Lobby{}
 
-	a := newSimulatedPlayer(l)
+	a := newSimulatedPlayer(context.Background(), l)
 	defer a.Close()
 	a.Send(protocol.JoinGame{Type: protocol.TypeJoinGame})
 	mustReceive(t, a) // waiting
 
-	b := newSimulatedPlayer(l)
+	b := newSimulatedPlayer(context.Background(), l)
 	b.Send(protocol.JoinGame{Type: protocol.TypeJoinGame})
 
 	mustReceive(t, a) // game_start
@@ -119,5 +121,47 @@ func TestHandleSendsOpponentLeftOnDisconnect(t *testing.T) {
 	}
 	if _, ok := left.(protocol.OpponentLeft); !ok {
 		t.Fatalf("got %#v, want OpponentLeft", left)
+	}
+}
+
+// TestHandleReturnsWhenContextCancelledWhileWaitingForPairing guards a
+// blocking point that closing the connection can't reach: a lone player
+// waiting to be paired is blocked on the lobby's channel, not on the conn,
+// so Handle must watch ctx itself here or it hangs forever on shutdown.
+func TestHandleReturnsWhenContextCancelledWhileWaitingForPairing(t *testing.T) {
+	l := &lobby.Lobby{}
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	serverSide, clientSide := net.Pipe()
+	serverConn := protocol.NewConn(serverSide)
+	a := protocol.NewConn(clientSide)
+	defer a.Close()
+
+	done := make(chan struct{})
+	go func() {
+		session.Handle(ctx, l, serverConn)
+		close(done)
+	}()
+
+	if err := a.Send(protocol.JoinGame{Type: protocol.TypeJoinGame}); err != nil {
+		t.Fatalf("a send join_game: %v", err)
+	}
+	if _, ok := mustReceive(t, a).(protocol.Waiting); !ok {
+		t.Fatal("expected a to receive Waiting first")
+	}
+
+	cancel()
+	// Stand-in for what serve()'s shutdown goroutine does in production:
+	// close the registered conn after cancellation. Handle must wait for
+	// this rather than closing serverConn on its own, so that whatever the
+	// caller sends before closing (e.g. server_shutdown) always goes out
+	// first -- see TestServeSendsServerShutdownToBothPlayersMidGame.
+	serverConn.Close()
+
+	select {
+	case <-done:
+	case <-time.After(2 * time.Second):
+		t.Fatal("Handle did not return within 2s of context cancellation while waiting for pairing")
 	}
 }
