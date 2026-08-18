@@ -163,12 +163,10 @@ func (c *Conn) Send(msg any) error {
 	return Encode(c.rwc, msg)
 }
 
-// Receive reads and decodes the next message.
 func (c *Conn) Receive() (any, error) {
 	return Decode(c.r)
 }
 
-// Close closes the underlying connection.
 func (c *Conn) Close() error {
 	return c.rwc.Close()
 }

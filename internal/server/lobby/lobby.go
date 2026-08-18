@@ -13,7 +13,6 @@ type waiter struct {
 	paired chan *room.Room
 }
 
-// Lobby pairs incoming players FIFO.
 type Lobby struct {
 	mu      sync.Mutex
 	waiting *waiter

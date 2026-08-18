@@ -1,7 +1,5 @@
 // Package game holds the tic-tac-toe board and rules, independent of any
-// networking. ApplyMove is real; CheckWinner is currently a stub (see its
-// doc comment) so higher layers can be built and wired up before the win
-// detection algorithm exists.
+// networking.
 package game
 
 import "fmt"
